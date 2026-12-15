@@ -184,6 +184,45 @@ function parseDate(v){
   function mk(y, mo, d){ return {y, m: mo, d, text: String(d).padStart(2,'0') + '/' + String(mo).padStart(2,'0') + '/' + y}; }
 }
 
+function tasaGeneral(d){
+  if (!d) return (typeof S !== 'undefined' && S && S.tarifa) ? S.tarifa : 15;
+  if (d.y < 2016 || (d.y === 2016 && d.m < 6)) return 14;
+  if (d.y < 2024 || (d.y === 2024 && d.m < 4)) return 12;
+  return (typeof S !== 'undefined' && S && S.tarifa) ? S.tarifa : 15;
+}
+function tasaFila(r){
+  const base = num(r.base), iva = num(r.iva), def = tasaGeneral(r.d);
+  if (base > 0 && iva > 0){
+    const ratio = iva / base * 100;
+    if (ratio >= def * 0.9 && ratio <= def * 1.05) return def;
+    for (const t of [15, 14, 13, 12, 8, 5]) if (Math.abs(ratio - t) <= 0.15) return t;
+  }
+  return def;
+}
+// Deja toda fila de compra/venta con sus bases separadas: b0 (tarifa 0%), bn (no objeto), be (exento), bg (gravada ≠ 0).
+function normalizarFila(r, cat){
+  const o = {...r}, iva = num(o.iva);
+  const tieneDet = o.b0 != null || o.bn != null || o.be != null || o.bg != null;
+  if (!tieneDet){
+    const base = num(cat === 'compras' ? o.base : (o.base ?? o.total));
+    if (cat === 'compras'){
+      if (iva > 0 && base > 0){
+        const t = tasaFila({...o, base, iva}), bgCalc = iva / (t / 100);
+        if (bgCalc >= base - 0.02){ o.bg = base; o.b0 = 0; }
+        else { o.bg = r2(bgCalc); o.b0 = Math.max(0, r2(base - o.bg)); }
+      } else { o.bg = 0; o.b0 = Math.max(0, base); }
+      o.bn = 0; o.be = 0;
+    } else {
+      if (iva > 0){ o.bg = base; o.b0 = 0; } else { o.b0 = base; o.bg = 0; }
+      o.bn = 0; o.be = 0;
+    }
+  }
+  o.b0 = num(o.b0); o.bn = num(o.bn); o.be = num(o.be); o.bg = num(o.bg); o.iva = iva;
+  o.base = r2(o.b0 + o.bn + o.be + o.bg);
+  return o;
+}
+function baseFila(r){ return r2(num(r.b0) + num(r.bn) + num(r.be) + num(r.bg)); }
+
 /* ================= tabla del SRI ================= */
 const TABLA_DEF = [
   [0,12208,0,0],[12208,15549,0,5],[15549,20188,167,10],[20188,26700,631,12],[26700,35136,1412,15],
@@ -309,20 +348,23 @@ function ventasFromAoa(aoa){
     if (!d) continue;                                  // salta filas de totales / pie
     const comp = col.comp >= 0 ? String(c[col.comp] ?? '').trim() : 'FACTURA', nc = norm(comp);
     const signo = nc.includes('retencion') ? 0 : nc.includes('credito') ? -1 : 1;
-    let b0 = 0, bg = 0;
+    let b0 = 0, bn = 0, be = 0, bg = 0;
     for (const j of baseCols){
       const v = num(c[j]), hn = H[j];
-      if (hn.includes('0%') || hn.includes('no objeto') || hn.includes('exent')) b0 += v; else bg += v;
+      if (hn.includes('no objeto')) bn += v;
+      else if (hn.includes('exent')) be += v;
+      else if (hn.includes('0%') || hn.includes('tarifa 0') || hn.includes('0 %')) b0 += v;
+      else bg += v;
     }
     const iva = col.iva >= 0 ? num(c[col.iva]) : 0, total = col.total >= 0 ? num(c[col.total]) : 0;
-    if (!baseCols.length) bg = total - iva;
+    if (!baseCols.length){ bg = Math.max(0, total - iva); }
     const clave = col.clave >= 0 ? String(c[col.clave] ?? '').trim() : '';
     const est = col.est >= 0 ? c[col.est] : '', pto = col.pto >= 0 ? c[col.pto] : '', sec = col.sec >= 0 ? c[col.sec] : '';
     const cli = col.cli >= 0 ? String(c[col.cli] ?? '').trim() : '';
     rows.push({
       clave, tipo: comp, d, est, pto, sec, ident: col.ident >= 0 ? String(c[col.ident] ?? '').trim() : '', cli,
       fAut: col.fAut >= 0 ? (c[col.fAut] instanceof Date ? parseDate(c[col.fAut])?.text : String(c[col.fAut] ?? '')) : '',
-      b0, bg, iva, total, signo,
+      b0, bn, be, bg, iva, total, signo,
       key: clave.length >= 40 ? clave : [d.text, est, pto, sec, cli, total].join('|')
     });
   }
@@ -382,40 +424,91 @@ function parseAnyXML(text){
   const t = (n, el = doc) => (el.getElementsByTagName(n)[0]?.textContent || '').trim();
   const nc = root === 'notaCredito', signo = nc ? -1 : 1, d = parseDate(t('fechaEmision'));
   const rucE = t('ruc'), idC = t('identificacionComprador'), clave = t('claveAcceso');
-  let b0 = 0, bg = 0, iva = 0;
+  let b0 = 0, bn = 0, be = 0, bg = 0, iva = 0;
   for (const ti of doc.getElementsByTagName('totalImpuesto')){
     if (t('codigo', ti) !== '2') continue;
-    const b = num(t('baseImponible', ti)), v = num(t('valor', ti)); iva += v; if (v === 0) b0 += b; else bg += b;
+    const cp = t('codigoPorcentaje', ti), tar = num(t('tarifa', ti));
+    const b = num(t('baseImponible', ti)), v = num(t('valor', ti));
+    iva += v;
+    if (cp === '6') bn += b;
+    else if (cp === '7') be += b;
+    else if (cp === '0' || (!cp && tar === 0)) b0 += b;
+    else bg += b;
   }
-  if (!b0 && !bg) bg = num(t('totalSinImpuestos'));
+  if (!b0 && !bn && !be && !bg){
+    const sinImp = num(t('totalSinImpuestos'));
+    if (iva === 0) b0 = sinImp; else bg = sinImp;
+  }
   const total = num(t(nc ? 'valorModificacion' : 'importeTotal')), serie = t('estab') + '-' + t('ptoEmi') + '-' + t('secuencial');
   if (rucE === S.ruc) return {kind: 'ventas', rows: [{clave, tipo: nc ? 'NOTA DE CREDITO' : 'FACTURA', d, est: t('estab'), pto: t('ptoEmi'), sec: t('secuencial'),
-    ident: idC, cli: t('razonSocialComprador'), fAut: '', b0, bg, iva, total, signo, key: clave}]};
+    ident: idC, cli: t('razonSocialComprador'), fAut: '', b0, bn, be, bg, iva, total, signo, key: clave}]};
   if (idC.slice(0, 10) === S.ruc.slice(0, 10)) return {kind: 'compras', rows: [{ruc: rucE, razon: t('razonSocial'), tipo: nc ? 'Nota de Crédito' : 'Factura', serie, clave,
-    fAut: '', fEmi: d.text, receptor: idC, base: r2(b0 + bg), iva, total, modif: '', signo, d}]};
+    fAut: '', fEmi: d.text, receptor: idC, base: r2(b0 + bn + be + bg), b0, bn, be, bg, iva, total, modif: '', signo, d}]};
   throw new Error('El comprobante no pertenece al RUC de esta empresa (emisor ' + rucE + ', comprador ' + idC + ')');
 }
 
 /* ================= declaración (IVA y renta) ================= */
-function declIVA(R){
-  const tar = (S.tarifa || 15) / 100, all = R.cY.concat(R.vY).filter(r => r.d);
-  const lastM = Math.max(0, ...all.map(r => r.d.m)) || 1, per = S.per === 'auto' ? (S.reg === 'emprendedor' ? (lastM <= 6 ? 's1' : 's2') : 'm' + lastM) : S.per;
+function declIVA(R, perOverride){
+  const all = R.cY.concat(R.vY).filter(r => r.d && r.signo !== 0).concat(R.rY.filter(r => r.d));
+  const lastM = Math.max(0, ...all.map(r => r.d.m)) || 1;
+  const per = perOverride || (S.per === 'auto' ? (S.reg === 'emprendedor' ? (lastM <= 6 ? 's1' : 's2') : 'm' + lastM) : S.per);
   const ok = r => r.d && (per === 'a' || (per[0] === 'm' && r.d.m === +per.slice(1)) || (per[0] === 's' && (+per.slice(1) === 1 ? r.d.m <= 6 : r.d.m > 6)));
-  const V = R.vY.filter(ok), C = R.cY.filter(ok), T = R.rY.filter(ok);
-  const sum = (a, f) => r2(a.reduce((x, r) => x + f(r), 0)), pos = a => a.filter(r => r.signo > 0);
-  const v411 = sum(V, r => r.signo * r.bg), v0 = sum(V, r => r.signo * r.b0), v419 = r2(v411 + v0), v421 = sum(V, r => r.signo * r.iva);
-  const c520 = sum(C, r => r.signo * r.iva), f563 = v419 ? Math.round(v411 / v419 * 10000) / 10000 : 0, c564 = r2(c520 * f563);
-  const dif = r2(v421 - c564), v601 = dif > 0 ? dif : 0, v602 = dif < 0 ? -dif : 0;
+  const V = R.vY.filter(ok), C = R.cY.filter(r => r.signo !== 0 && ok(r)), T = R.rY.filter(ok);
+  const sum = (a, f) => r2(a.reduce((x, r) => x + f(r), 0));
+  const gross = (a, k) => sum(a.filter(r => r.signo > 0), r => r[k]);
+  const net = (a, k) => sum(a, r => r.signo * r[k]);
+
+  const v401 = gross(V, 'bg'), v411 = net(V, 'bg');
+  const v403 = gross(V, 'b0'), v413 = net(V, 'b0');
+  const v431 = r2(gross(V, 'bn') + gross(V, 'be')), v441 = r2(net(V, 'bn') + net(V, 'be'));
+  const v421 = net(V, 'iva');
+  const v409 = r2(v401 + v403), v419 = r2(v411 + v413), v429 = v421;
+
+  const c500 = gross(C, 'bg'), c510 = net(C, 'bg'), c520 = net(C, 'iva');
+  const c507 = gross(C, 'b0'), c517 = net(C, 'b0');
+  const c531 = gross(C, 'bn'), c541 = net(C, 'bn');
+  const c532 = gross(C, 'be'), c542 = net(C, 'be');
+  const c509 = r2(c500 + c507), c519 = r2(c510 + c517), c529 = c520;
+
+  const f563 = v419 ? Math.round(v411 / v419 * 10000) / 10000 : 0;
+  const c564 = r2(c520 * f563), c565 = r2(c520 - c564);
+  const dif = r2(v429 - c564), v601 = dif > 0 ? dif : 0, v602 = dif < 0 ? -dif : 0;
   const v609 = r2(T.reduce((a, d) => a + d.lineas.filter(l => l.tipo === 'IVA').reduce((x, l) => x + l.valor, 0), 0));
-  return {per, filas: [
-    ['401', 'Ventas gravadas tarifa ≠ 0 · valor bruto', sum(pos(V), r => r.bg)], ['411', 'Ventas gravadas · valor neto (bruto − notas de crédito)', v411], ['421', 'IVA generado en ventas', v421],
-    ['—', 'Ventas tarifa 0% · neto (casillero de ventas 0% según tu formulario)', v0], ['419', 'Total ventas · valor neto', v419], ['429', 'Total impuesto generado (= 482)', v421],
-    ['500', 'Adquisiciones gravadas con crédito · bruto (estimado: IVA ÷ tarifa)', sum(pos(C), r => r.iva / tar)], ['510', 'Adquisiciones gravadas · neto (estimado)', sum(C, r => r.signo * r.iva / tar)], ['520', 'IVA en adquisiciones', c520],
-    ['509', 'Total adquisiciones y pagos · bruto', sum(pos(C), r => r.base)], ['519', 'Total adquisiciones y pagos · neto', sum(C, r => r.signo * r.base)],
-    ['563', 'Factor de proporcionalidad (411 ÷ 419)', f563], ['564', 'Crédito tributario aplicable (520 × 563)', c564],
-    ['601', 'Impuesto causado (si 499 − 564 > 0)', v601], ['602', 'Crédito tributario del período (si es < 0)', v602],
-    ['609', 'Retenciones de IVA que te hicieron en el período', v609], ['620', 'Subtotal a pagar (601 − 609, si > 0)', Math.max(0, r2(v601 - v609))],
-    ['—', 'Saldo a favor por retenciones (para el próximo mes)', Math.max(0, r2(v609 - v601))]]};
+  const v620 = Math.max(0, r2(v601 - v609)), v617 = Math.max(0, r2(v609 - v601));
+
+  const filas = [
+    ['401', 'Ventas locales gravadas tarifa ≠ 0 (12% / 15%) · valor bruto', v401],
+    ['411', 'Ventas locales gravadas tarifa ≠ 0 · valor neto (bruto − N/C)', v411],
+    ['421', 'IVA generado en ventas gravadas', v421],
+    ['403', 'Ventas locales tarifa 0% que no dan derecho a crédito · bruto', v403],
+    ['413', 'Ventas locales tarifa 0% que no dan derecho a crédito · neto', v413],
+    ['431', 'Transferencias no objeto o exentas de IVA · bruto', v431],
+    ['441', 'Transferencias no objeto o exentas de IVA · neto', v441],
+    ['409', 'TOTAL ventas y otras operaciones · valor bruto (sin 431)', v409],
+    ['419', 'TOTAL ventas y otras operaciones · valor neto (sin 431)', v419],
+    ['429', 'TOTAL impuesto generado en ventas', v429],
+    ['500', 'Adquisiciones gravadas tarifa ≠ 0 con derecho a crédito · bruto', c500],
+    ['510', 'Adquisiciones gravadas tarifa ≠ 0 con derecho a crédito · neto', c510],
+    ['520', 'IVA en adquisiciones gravadas', c520],
+    ['507', 'Adquisiciones y pagos gravados tarifa 0% · bruto', c507],
+    ['517', 'Adquisiciones y pagos gravados tarifa 0% · neto', c517],
+    ['531', 'Adquisiciones no objeto de IVA · bruto', c531],
+    ['541', 'Adquisiciones no objeto de IVA · neto', c541],
+    ['532', 'Adquisiciones exentas del pago de IVA · bruto', c532],
+    ['542', 'Adquisiciones exentas del pago de IVA · neto', c542],
+    ['509', 'TOTAL adquisiciones y pagos · valor bruto (sin 531 / 532)', c509],
+    ['519', 'TOTAL adquisiciones y pagos · valor neto (sin 531 / 532)', c519],
+    ['529', 'TOTAL impuesto generado en adquisiciones', c529],
+    ['563', 'Factor de proporcionalidad (411 ÷ 419)', f563],
+    ['564', 'Crédito tributario aplicable (520 × 563)', c564],
+    ['565', 'IVA no considerado crédito por factor (520 − 564)', c565],
+    ['601', 'Impuesto causado (429 − 564, si > 0)', v601],
+    ['602', 'Crédito tributario del período (si 564 > 429)', v602],
+    ['609', 'Retenciones de IVA que te hicieron en el período', v609],
+    ['620', 'Subtotal a pagar (601 − 609, si > 0)', v620],
+    ['617', 'Saldo a favor por retenciones para el próximo mes', v617]
+  ];
+  return {per, filas, datos: {v401, v411, v421, v403, v413, v431, v441, v409, v419, v429, c500, c510, c520, c507, c517, c531, c541, c532, c542, c509, c519, c529, f563, c564, c565, v601, v602, v609, v620, v617}};
 }
 const copyRows = l => l.map(([c, t, v]) => `<tr><td>${c}</td><td>${t}</td><td class="r">${fmt(v)}</td><td><button class="btn small" data-copy="${v.toFixed(c === '563' ? 4 : 2)}">Copiar</button></td></tr>`).join('');
 
@@ -464,8 +557,8 @@ function compute(){
   const R = {compras: [], ventas: [], ret: [], dup: {c: 0, v: 0, r: 0}, sinContar: 0, years: new Set()};
   const seenC = new Set(), seenV = new Set(), seenR = new Set();
   for (const f of S.files){
-    if (f.kind === 'compras') for (const r of f.rows){ if (seenC.has(r.clave)) { R.dup.c++; continue; } seenC.add(r.clave); R.compras.push(r); }
-    if (f.kind === 'ventas')  for (const r of f.rows){ const kv = ventaKey(r); if (seenV.has(kv)) { R.dup.v++; continue; } seenV.add(kv);   R.ventas.push(r); }
+    if (f.kind === 'compras') for (const raw of f.rows){ if (seenC.has(raw.clave)) { R.dup.c++; continue; } seenC.add(raw.clave); R.compras.push(normalizarFila(raw, 'compras')); }
+    if (f.kind === 'ventas')  for (const raw of f.rows){ const kv = ventaKey(raw); if (seenV.has(kv)) { R.dup.v++; continue; } seenV.add(kv);   R.ventas.push(normalizarFila(raw, 'ventas')); }
     if (f.kind === 'ret'){ const d = f.doc; if (seenR.has(d.clave)) { R.dup.r++; continue; } seenR.add(d.clave); R.ret.push(d); }
   }
   [...R.compras, ...R.ventas, ...R.ret].forEach(r => r.d && R.years.add(r.d.y));
@@ -475,8 +568,8 @@ function compute(){
   const inY = r => R.year === null || (r.d && r.d.y === R.year);
   R.cY = R.compras.filter(inY); R.vY = R.ventas.filter(inY); R.rY = R.ret.filter(inY);
   R.fuera = (R.compras.length - R.cY.length) + (R.ventas.length - R.vY.length) + (R.ret.length - R.rY.length);
-  R.gastos = r2(R.cY.reduce((a, r) => a + r.signo * r.base, 0));
-  R.ingresos = r2(R.vY.reduce((a, r) => a + r.signo * (r.b0 + r.bg), 0));
+  R.gastos = r2(R.cY.reduce((a, r) => a + r.signo * baseFila(r), 0));
+  R.ingresos = r2(R.vY.reduce((a, r) => a + r.signo * baseFila(r), 0));
   R.retRenta = r2(R.rY.reduce((a, d) => a + d.lineas.filter(l => l.tipo === 'RENTA').reduce((x, l) => x + l.valor, 0), 0));
   R.retIva = r2(R.rY.reduce((a, d) => a + d.lineas.filter(l => l.tipo === 'IVA').reduce((x, l) => x + l.valor, 0), 0));
   R.notas = r2(S.manual.filter(m => R.year === null || +m.fecha.slice(0, 4) === R.year).reduce((a, m) => a + m.valor, 0));
@@ -570,7 +663,7 @@ function mesRows(){
   const lastC = Math.max(0, ...R.cY.filter(r => r.d).map(r => r.d.m));
   for (let m = 1; m <= 12; m++){
     const c = R.cY.filter(r => r.d && r.d.m === m), v = R.vY.filter(r => r.d && r.d.m === m), t = R.rY.filter(d => d.d && d.d.m === m);
-    out.push({m, nc: c.length, gc: r2(c.reduce((a, r) => a + r.signo * r.base, 0)), nv: v.length, iv: r2(v.reduce((a, r) => a + r.signo * (r.b0 + r.bg), 0)),
+    out.push({m, nc: c.length, gc: r2(c.reduce((a, r) => a + r.signo * baseFila(r), 0)), nv: v.length, iv: r2(v.reduce((a, r) => a + r.signo * baseFila(r), 0)),
       nr: t.length, rr: r2(t.reduce((a, d) => a + d.lineas.filter(l => l.tipo === 'RENTA').reduce((x, l) => x + l.valor, 0), 0)), miss: !c.length && m <= lastC});
   }
   return out;
@@ -588,14 +681,14 @@ function renderTab(){
   } else if (S.tab === 'compras'){
     const q = norm(S.q), rows = R.cY.filter(r => !q || norm(r.razon + ' ' + r.serie + ' ' + r.ruc).includes(q));
     B.innerHTML = `<p><input type="text" id="q" placeholder="Buscar proveedor, RUC o número…" value="${esc(S.q)}" style="width:300px"> <span class="muted">${rows.length} de ${R.cY.length}</span></p>` +
-      tbl('<th>Fecha</th><th>Emisor</th><th>Tipo</th><th>Serie</th><th class="r">Sin impuestos</th><th class="r">IVA</th><th class="r">Total</th>',
-        rows.map(r => `<tr><td>${r.fEmi}</td><td>${esc(r.razon)}</td><td>${esc(r.tipo)}</td><td>${esc(r.serie)}</td><td class="r">${fmt(r.signo * r.base)}</td><td class="r">${fmt(r.iva)}</td><td class="r">${fmt(r.total)}</td></tr>`).join(''),
-        `<tr class="tot"><td colspan="4">TOTAL (todas las filas del año, sin filtro de búsqueda)</td><td class="r">${fmt(R.gastos)}</td><td class="r">${fmt(R.cY.reduce((a, r) => a + r.signo * r.iva, 0))}</td><td class="r">${fmt(R.cY.reduce((a, r) => a + r.signo * r.total, 0))}</td></tr>`);
+      tbl('<th>Fecha</th><th>Emisor</th><th>Tipo</th><th>Serie</th><th class="r">Base 0%</th><th class="r">Base gravada</th><th class="r">No objeto / exenta</th><th class="r">IVA</th><th class="r">Total</th>',
+        rows.map(r => `<tr><td>${r.fEmi}</td><td>${esc(r.razon)}</td><td>${esc(r.tipo)}</td><td>${esc(r.serie)}</td><td class="r">${fmt(r.signo * r.b0)}</td><td class="r">${fmt(r.signo * r.bg)}</td><td class="r">${fmt(r.signo * (r.bn + r.be))}</td><td class="r">${fmt(r.signo * r.iva)}</td><td class="r">${fmt(r.signo * r.total)}</td></tr>`).join(''),
+        `<tr class="tot"><td colspan="4">TOTAL (todas las filas del año, sin filtro de búsqueda)</td><td class="r">${fmt(R.cY.reduce((a, r) => a + r.signo * r.b0, 0))}</td><td class="r">${fmt(R.cY.reduce((a, r) => a + r.signo * r.bg, 0))}</td><td class="r">${fmt(R.cY.reduce((a, r) => a + r.signo * (r.bn + r.be), 0))}</td><td class="r">${fmt(R.cY.reduce((a, r) => a + r.signo * r.iva, 0))}</td><td class="r">${fmt(R.cY.reduce((a, r) => a + r.signo * r.total, 0))}</td></tr>`);
     const q2 = $('#q'); if (q2) q2.addEventListener('input', e => { S.q = e.target.value; const pos = e.target.selectionStart; renderTab(); const n = $('#q'); n.focus(); n.setSelectionRange(pos, pos); });
   } else if (S.tab === 'ventas'){
-    B.innerHTML = R.vY.length ? tbl('<th>Fecha</th><th>Comprobante</th><th>Número</th><th>Cliente</th><th class="r">Base 0%</th><th class="r">Base gravada</th><th class="r">IVA</th><th class="r">Total</th>',
-      R.vY.map(r => `<tr><td>${r.d.text}</td><td>${esc(r.tipo)}</td><td>${esc([r.est, r.pto, r.sec].filter(x => x !== '' && x != null).join('-'))}</td><td>${esc(r.cli)}</td><td class="r">${fmt(r.signo * r.b0)}</td><td class="r">${fmt(r.signo * r.bg)}</td><td class="r">${fmt(r.signo * r.iva)}</td><td class="r">${fmt(r.signo * r.total)}</td></tr>`).join(''),
-      `<tr class="tot"><td colspan="4">TOTAL</td><td class="r">${fmt(R.vY.reduce((a, r) => a + r.signo * r.b0, 0))}</td><td class="r">${fmt(R.vY.reduce((a, r) => a + r.signo * r.bg, 0))}</td><td class="r">${fmt(R.vY.reduce((a, r) => a + r.signo * r.iva, 0))}</td><td class="r">${fmt(R.vY.reduce((a, r) => a + r.signo * r.total, 0))}</td></tr>`)
+    B.innerHTML = R.vY.length ? tbl('<th>Fecha</th><th>Comprobante</th><th>Número</th><th>Cliente</th><th class="r">Base 0%</th><th class="r">Base gravada</th><th class="r">Base no objeto</th><th class="r">Base exenta</th><th class="r">IVA</th><th class="r">Total</th>',
+      R.vY.map(r => `<tr><td>${r.d.text}</td><td>${esc(r.tipo)}</td><td>${esc([r.est, r.pto, r.sec].filter(x => x !== '' && x != null).join('-'))}</td><td>${esc(r.cli)}</td><td class="r">${fmt(r.signo * r.b0)}</td><td class="r">${fmt(r.signo * r.bg)}</td><td class="r">${fmt(r.signo * r.bn)}</td><td class="r">${fmt(r.signo * r.be)}</td><td class="r">${fmt(r.signo * r.iva)}</td><td class="r">${fmt(r.signo * r.total)}</td></tr>`).join(''),
+      `<tr class="tot"><td colspan="4">TOTAL</td><td class="r">${fmt(R.vY.reduce((a, r) => a + r.signo * r.b0, 0))}</td><td class="r">${fmt(R.vY.reduce((a, r) => a + r.signo * r.bg, 0))}</td><td class="r">${fmt(R.vY.reduce((a, r) => a + r.signo * r.bn, 0))}</td><td class="r">${fmt(R.vY.reduce((a, r) => a + r.signo * r.be, 0))}</td><td class="r">${fmt(R.vY.reduce((a, r) => a + r.signo * r.iva, 0))}</td><td class="r">${fmt(R.vY.reduce((a, r) => a + r.signo * r.total, 0))}</td></tr>`)
       : '<p class="muted">Sin ventas cargadas. Sube el Excel de ventas del SRI.</p>';
   } else if (S.tab === 'ret'){
     const lines = R.rY.flatMap(d => d.lineas.map(l => ({d, l})));
@@ -612,15 +705,29 @@ function renderTab(){
     B.querySelectorAll('[data-nd]').forEach(b => b.onclick = () => { S.manual.splice(+b.dataset.nd, 1); update(); });
   } else if (S.tab === 'decl'){
     const I = declIVA(R), reb = S.rebaja || 0, c842 = Math.max(0, r2(R.calc.causado - reb)), neto = r2(c842 - R.retRenta), base = Math.max(0, R.base);
-    const per = ['<option value="auto">Último mes con datos</option>'].concat(MESES.map((n, i) => `<option value="m${i + 1}">${n}</option>`), ['<option value="s1">Semestre 1</option>', '<option value="s2">Semestre 2</option>', '<option value="a">Año completo</option>']).join('');
+    const yTxt = R.year ?? '';
+    const per = ['<option value="auto">Automático (último mes con datos)</option>'].concat(MESES.map((n, i) => `<option value="m${i + 1}">${n}${yTxt ? ' ' + yTxt : ''}</option>`), ['<option value="s1">Semestre 1 (ene–jun)</option>', '<option value="s2">Semestre 2 (jul–dic)</option>', '<option value="a">Año completo</option>']).join('');
     const renta = S.reg !== 'general' ? [['—', 'Ingresos brutos', R.ingresos], ['—', 'Impuesto RIMPE (tabla)', R.calc.causado], ['—', 'Retenciones en la fuente de renta', R.retRenta], ['—', R.pagar < 0 ? 'Saldo a favor' : 'Impuesto a pagar', Math.abs(R.pagar)]] : [['741', 'Total ingresos', R.ingresos], ['751', 'Total gastos deducibles (compras + notas de venta)', r2(R.gastos + R.notas)], ['759', 'Renta imponible (741 − 751)', base], ['769', 'Subtotal base gravada', base], ['832', 'Base imponible gravada', base],
       ['839', 'Total impuesto causado', R.calc.causado], ['828', 'Rebaja por gastos personales (la ingresas aquí)', reb], ['842', 'Impuesto causado después de la rebaja', c842],
       ['—', 'Retenciones en la fuente de renta (casillero según tu formulario en línea)', R.retRenta], ['—', neto < 0 ? 'Saldo a favor' : 'Impuesto a pagar', Math.abs(neto)]];
+    const par = (a, b) => `${fmt(a)} / ${fmt(b)}`;
+    const mesHead = '<th>Mes</th><th class="r">Ventas gravadas 401 / 411</th><th class="r">IVA ventas 421</th><th class="r">Ventas 0% 403 / 413</th><th class="r">No objeto 431 / 441</th><th class="r">Compras gravadas 500 / 510</th><th class="r">IVA compras 529</th><th class="r">Compras 0% 507 / 517</th><th class="r">Compras no objeto 531 / 541</th><th class="r">Compras exentas 532 / 542</th><th class="r">Ret. IVA 609</th><th class="r">A pagar 620</th>';
+    const mesBody = MESES.map((n, i) => {
+      const perM = 'm' + (i + 1), d = declIVA(R, perM).datos;
+      const hay = [d.v401, d.v411, d.v421, d.v403, d.v413, d.v431, d.v441, d.c500, d.c510, d.c520, d.c507, d.c517, d.c531, d.c541, d.c532, d.c542, d.v609].some(v => v !== 0);
+      const cls = I.per === perM ? ' class="tot"' : (hay ? '' : ' class="muted"');
+      return `<tr data-mper="${perM}"${cls} style="cursor:pointer" title="Clic para ver este mes"><td>${n}</td><td class="r">${par(d.v401, d.v411)}</td><td class="r">${fmt(d.v421)}</td><td class="r">${par(d.v403, d.v413)}</td><td class="r">${par(d.v431, d.v441)}</td><td class="r">${par(d.c500, d.c510)}</td><td class="r">${fmt(d.c529)}</td><td class="r">${par(d.c507, d.c517)}</td><td class="r">${par(d.c531, d.c541)}</td><td class="r">${par(d.c532, d.c542)}</td><td class="r">${fmt(d.v609)}</td><td class="r">${fmt(d.v620)}</td></tr>`;
+    }).join('');
+    const anio = declIVA(R, 'a').datos;
+    const mesFoot = `<tr class="tot"><td>AÑO</td><td class="r">${par(anio.v401, anio.v411)}</td><td class="r">${fmt(anio.v421)}</td><td class="r">${par(anio.v403, anio.v413)}</td><td class="r">${par(anio.v431, anio.v441)}</td><td class="r">${par(anio.c500, anio.c510)}</td><td class="r">${fmt(anio.c529)}</td><td class="r">${par(anio.c507, anio.c517)}</td><td class="r">${par(anio.c531, anio.c541)}</td><td class="r">${par(anio.c532, anio.c542)}</td><td class="r">${fmt(anio.v609)}</td><td class="r">${fmt(anio.v620)}</td></tr>`;
     B.innerHTML = `<h2>IVA · formulario 104 / 104A</h2>
-      <div class="toolbar" style="margin:0 0 10px"><label>Período <select id="dPer">${per}</select></label><label>Tarifa IVA % <input id="dTar" type="number" step="0.01" value="${S.tarifa}" style="width:80px"></label></div>` +
+      <div class="toolbar" style="margin:0 0 10px"><label>Período <select id="dPer">${per}</select></label><label>Tarifa IVA general % <input id="dTar" type="number" step="0.01" value="${S.tarifa}" style="width:80px"></label></div>` +
       (S.reg === 'popular' ? '<p class="muted">Negocio Popular: no hay declaración de IVA.</p>' : tbl('<th>Casillero</th><th>Concepto</th><th class="r">Valor</th><th></th>', copyRows(I.filas))) +
-      `<p class="muted" style="font-size:12.5px">Compras: el TXT del SRI no separa base 0% y gravada, por eso 500/510 se estiman con IVA ÷ tarifa. No incluye saldos de meses anteriores (483/605). Las personas naturales sin contabilidad usan el 104A: confirma ahí los números de casillero.</p>
-      <h2 style="margin-top:20px">Renta · formulario en línea de personas naturales ${R.year ?? ''}</h2>
+      `<p class="muted" style="font-size:12.5px">Ventas 0% → casilleros 403/413 (sin derecho a crédito; si dan derecho va en 405/415). Ventas no objeto o exentas → 431/441. Compras 0% → 507/517. Compras no objeto → 531/541 y exentas → 532/542. Compras gravadas → 500/510/520 y total de IVA de compras → 529. El 409/419 no incluye 431/441 y el 509/519 no incluye 531/541 ni 532/542, igual que en el formulario 104. En XML se usa codigoPorcentaje (0% = 0, no objeto = 6, exento = 7); en el TXT de compras del SRI no viene ese código: la base gravada se calcula con IVA ÷ tarifa y el resto se asigna a 0%, así que para separar no objeto/exentas en compras hay que subir la factura XML. No incluye saldos de meses anteriores (483/605).</p>
+      <h2 style="margin-top:20px">IVA por meses · casilleros del formulario 104</h2>
+      <p class="muted" style="font-size:12.5px;margin:0 0 8px">Haz clic en un mes para cargar sus casilleros arriba. Las columnas con dos casilleros muestran <b>bruto / neto</b>.</p>` +
+      tbl(mesHead, mesBody, mesFoot) +
+      `<h2 style="margin-top:20px">Renta · formulario en línea de personas naturales ${R.year ?? ''}</h2>
       <div class="toolbar" style="margin:0 0 10px"><label>Rebaja por gastos personales (USD) <input id="dReb" type="number" step="0.01" value="${reb}" style="width:130px"></label></div>` +
       tbl('<th>Casillero</th><th>Concepto</th><th class="r">Valor</th><th></th>', copyRows(renta)) +
       `<p class="muted" style="font-size:12.5px">Los casilleros “—” dependen de las preguntas del formulario del SRI. La rebaja por gastos personales tiene topes según tus cargas familiares: verifícala antes de declarar.</p>`;
@@ -629,6 +736,7 @@ function renderTab(){
     $('#dPer').value = S.per; $('#dPer').onchange = e => { S.per = e.target.value; renderTab(); };
     $('#dTar').onchange = e => { S.tarifa = parseFloat(e.target.value) || 15; renderTab(); };
     $('#dReb').onchange = e => { S.rebaja = parseFloat(e.target.value) || 0; renderTab(); };
+    B.querySelectorAll('tr[data-mper]').forEach(tr => tr.onclick = () => { S.per = tr.dataset.mper; renderTab(); });
     if (S.reg !== 'general') $('#dReb').closest('.toolbar').style.display = 'none';
   } else if (S.tab === 'tabla'){
     const y = R.year ?? 0, T = getTabla(y), ed = () => { if (!S.tablas[y]) S.tablas[y] = JSON.parse(JSON.stringify(T)); return S.tablas[y]; };
@@ -663,17 +771,18 @@ function exportXlsx(){
   /* VENTAS */
   const vRows = R.vY.filter(r => r.signo !== 0);
   const vA = [['INFORME DE IMPUESTOS EN VENTAS'], ['REPORTE DE VENTAS'], ['RAZÓN SOCIAL: ' + S.name + ' · RUC ' + S.ruc], [], ['FACTURAS'],
-    ['Clave de Acceso','Comprobante','Fecha de Emisión','Establecimiento','Punto de Emisión','Secuencial','Identificación','Cliente/Proveedor','Fecha Autorización','Base 0%','Base IVA','IVA','Total']];
-  vRows.forEach(r => vA.push([r.clave, r.tipo, r.d.text, r.est, r.pto, r.sec, r.ident, r.cli, r.fAut, cell(r.signo * r.b0), cell(r.signo * r.bg), cell(r.signo * r.iva), cell(r.signo * r.total)]));
+    ['Clave de Acceso','Comprobante','Fecha de Emisión','Establecimiento','Punto de Emisión','Secuencial','Identificación','Cliente/Proveedor','Fecha Autorización','Base 0%','Base gravada','Base no objeto','Base exenta','IVA','Total']];
+  vRows.forEach(r => vA.push([r.clave, r.tipo, r.d.text, r.est, r.pto, r.sec, r.ident, r.cli, r.fAut, cell(r.signo * r.b0), cell(r.signo * r.bg), cell(r.signo * r.bn), cell(r.signo * r.be), cell(r.signo * r.iva), cell(r.signo * r.total)]));
   const vFirst = 7, vLast = Math.max(vA.length, 7), vTot = vLast + 1;
   const sv = k => r2(vRows.reduce((a, r) => a + r.signo * r[k], 0));
-  const vTotRow = new Array(13).fill(''); vTotRow[8] = 'Total';
+  const vTotRow = new Array(15).fill(''); vTotRow[8] = 'Total';
   vTotRow[9] = cell(sv('b0'), `SUM(J${vFirst}:J${vLast})`); vTotRow[10] = cell(sv('bg'), `SUM(K${vFirst}:K${vLast})`);
-  vTotRow[11] = cell(sv('iva'), `SUM(L${vFirst}:L${vLast})`); vTotRow[12] = cell(sv('total'), `SUM(M${vFirst}:M${vLast})`);
+  vTotRow[11] = cell(sv('bn'), `SUM(L${vFirst}:L${vLast})`); vTotRow[12] = cell(sv('be'), `SUM(M${vFirst}:M${vLast})`);
+  vTotRow[13] = cell(sv('iva'), `SUM(N${vFirst}:N${vLast})`); vTotRow[14] = cell(sv('total'), `SUM(O${vFirst}:O${vLast})`);
   while (vA.length < vLast) vA.push([]);
   vA.push(vTotRow);
   const wsV = XLSX.utils.aoa_to_sheet(vA);
-  wsV['!cols'] = [20,14,14,14,14,12,16,40,18,12,12,10,12].map(w => ({wch: w}));
+  wsV['!cols'] = [20,14,14,14,14,12,16,40,18,12,12,12,12,10,12].map(w => ({wch: w}));
 
   /* RETENCIONES */
   const rLines = R.rY.flatMap(d => d.lineas.filter(l => l.tipo === 'RENTA' || l.tipo === 'IVA').map(l => ({d, l})));
@@ -708,7 +817,7 @@ function exportXlsx(){
   T.forEach((r, i) => { const n = 4 + i; set('A' + n, r[0]); set('B' + n, r[1] === null ? 'En adelante' : r[1]); set('C' + n, r[2]); set('D' + n, r[3] / 100, null, '0.00%'); });
   const L = 'LOOKUP(G7,$A$4:$A$13', c = R.calc;
   set('F1', 'IMPUESTO A LA RENTA'); set('F2', `ENERO A ${MESES[(R.cY.length ? Math.max(...R.cY.filter(r => r.d).map(r => r.d.m)) : hoy.getMonth() + 1) - 1].toUpperCase()} ${yr}`);
-  set('F3', 'INGRESOS'); set('G3', R.ingresos, `VENTAS!J${vTot}+VENTAS!K${vTot}`, '0.00');
+  set('F3', 'INGRESOS'); set('G3', R.ingresos, `VENTAS!J${vTot}+VENTAS!K${vTot}+VENTAS!L${vTot}+VENTAS!M${vTot}`, '0.00');
   set('F4', '(-)Gastos del negocio'); set('G4', R.gastos, `COMPRAS!I${cTot}`, '0.00');
   set('F5', '(-)NOTAS DE VENTA VALIDAS'); set('G5', R.notas, `SUM('NOTAS DE VENTA'!D2:D${nLast})`, '0.00');
   set('F7', '(=)Base Imponible'); set('G7', R.base, 'G3-G4-G5', '0.00');
@@ -727,7 +836,7 @@ function exportXlsx(){
 
   /* RESUMEN */
   const wsS = XLSX.utils.aoa_to_sheet([[S.name + ' · RUC ' + S.ruc], [`AL ${hoy.getDate()} DE ${MESES[hoy.getMonth()].toUpperCase()} DEL ${hoy.getFullYear()}`], ['COMPRAS','RETENCIONES','VENTAS'],
-    [cell(R.gastos, `COMPRAS!I${cTot}`, '0.00'), cell(R.retRenta, `RETENCIONES!G${rTot}`, '0.00'), cell(R.ingresos, `VENTAS!J${vTot}+VENTAS!K${vTot}`, '0.00')]]);
+    [cell(R.gastos, `COMPRAS!I${cTot}`, '0.00'), cell(R.retRenta, `RETENCIONES!G${rTot}`, '0.00'), cell(R.ingresos, `VENTAS!J${vTot}+VENTAS!K${vTot}+VENTAS!L${vTot}+VENTAS!M${vTot}`, '0.00')]]);
   wsS['!cols'] = [18,18,18].map(w => ({wch: w}));
 
   XLSX.utils.book_append_sheet(wb, ws, 'IMP.RENTA ' + yr);
