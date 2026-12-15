@@ -107,7 +107,7 @@ footer{max-width:1180px;margin:0 auto;padding:0 20px 30px;color:var(--muted);fon
     </div>
     <div class="grid3">
       <div class="src"><h3>Compras <span class="n" id="nC">0</span></h3><div class="sub">TXT “Recibidos” del SRI</div><ul id="lC"></ul></div>
-      <div class="src"><h3>Ventas <span class="n" id="nV">0</span></h3><div class="sub">Reporte de ventas en Excel</div><ul id="lV"></ul></div>
+      <div class="src"><h3>Ventas <span class="n" id="nV">0</span></h3><div class="sub">Excel/XML del SRI o manual</div><ul id="lV"></ul></div>
       <div class="src"><h3>Retenciones <span class="n" id="nR">0</span></h3><div class="sub">Comprobantes de retención XML</div><ul id="lR"></ul></div>
     </div>
     <div id="msgs"></div>
@@ -236,22 +236,22 @@ async function api(path, opt){ const r = await fetch(path, opt); if (!r.ok) thro
 function syncUp(){
   if (!SERVER || !S.ruc) return; clearTimeout(syncT);
   syncT = setTimeout(() => api('api/emp/' + S.ruc, {method: 'PUT', headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify({name: S.name, reg: S.reg, data: {manual: S.manual, tablas: S.tablas, files: S.files, nextId: S.nextId}})})
+    body: JSON.stringify({name: S.name, reg: S.reg, data: {manual: S.manual, ventasManual: S.ventasManual, tablas: S.tablas, files: S.files, nextId: S.nextId}})})
     .then(() => { S.savedAt = new Date().toLocaleTimeString('es-EC'); renderEmp(); }).catch(() => alert('No se pudo guardar en el servidor. Revisa la conexión.')), 800);
 }
 function saveEmp(){
   if (!S.ruc) return;
   const emps = LS.get('renta_emps', {}); emps[S.ruc] = {name: S.name, reg: S.reg}; LS.set('renta_emps', emps);
-  if (!LS.set('renta_d_' + S.ruc, {manual: S.manual, tablas: S.tablas, files: S.files, nextId: S.nextId}))
+  if (!LS.set('renta_d_' + S.ruc, {manual: S.manual, ventasManual: S.ventasManual, tablas: S.tablas, files: S.files, nextId: S.nextId}))
     S.errors.push({t: 'warn', x: 'No se pudo guardar en el navegador (almacenamiento lleno).'});
   syncUp();
 }
 function loadEmp(ruc){
   const d = LS.get('renta_d_' + ruc, {}), e = LS.get('renta_emps', {})[ruc];
-  Object.assign(S, {ruc, name: e ? e.name : '', reg: e?.reg || 'general', manual: d.manual || [], tablas: d.tablas || {}, files: d.files || [], nextId: d.nextId || 1, errors: []});
+  Object.assign(S, {ruc, name: e ? e.name : '', reg: e?.reg || 'general', manual: d.manual || [], ventasManual: d.ventasManual || [], tablas: d.tablas || {}, files: d.files || [], nextId: d.nextId || 1, errors: []});
   LS.set('renta_last', ruc);
 }
-function resetEmp(){ Object.assign(S, {ruc: '', name: '', reg: 'general', manual: [], tablas: {}, files: [], errors: []}); }
+function resetEmp(){ Object.assign(S, {ruc: '', name: '', reg: 'general', manual: [], ventasManual: [], tablas: {}, files: [], errors: []}); }
 function parseTablaTxt(txt){
   const rows = [];
   for (let line of txt.split(/\r?\n/)){
@@ -513,7 +513,7 @@ function declIVA(R, perOverride){
 const copyRows = l => l.map(([c, t, v]) => `<tr><td>${c}</td><td>${t}</td><td class="r">${fmt(v)}</td><td><button class="btn small" data-copy="${v.toFixed(c === '563' ? 4 : 2)}">Copiar</button></td></tr>`).join('');
 
 /* ================= estado ================= */
-const S = {files: [], errors: [], year: 'auto', tab: 'mes', q: '', R: null, nextId: 1, ruc: '', name: '', reg: 'general', manual: [], tablas: {}, per: 'auto', tarifa: 15, rebaja: 0};
+const S = {files: [], errors: [], year: 'auto', tab: 'mes', q: '', R: null, nextId: 1, ruc: '', name: '', reg: 'general', manual: [], ventasManual: [], tablas: {}, per: 'auto', tarifa: 15, rebaja: 0};
 
 async function addFiles(list){
   S.errors = [];   // los avisos de la carga anterior ya no se muestran
@@ -561,6 +561,14 @@ function compute(){
     if (f.kind === 'ventas')  for (const raw of f.rows){ const kv = ventaKey(raw); if (seenV.has(kv)) { R.dup.v++; continue; } seenV.add(kv);   R.ventas.push(normalizarFila(raw, 'ventas')); }
     if (f.kind === 'ret'){ const d = f.doc; if (seenR.has(d.clave)) { R.dup.r++; continue; } seenR.add(d.clave); R.ret.push(d); }
   }
+  for (const m of (S.ventasManual || [])){
+    const d = parseDate(m.fecha); if (!d) continue;
+    const b0 = num(m.b0), bg = num(m.bg), iva = num(m.iva);
+    if (!(b0 > 0 || bg > 0 || iva > 0)) continue;
+    R.ventas.push({clave: '', tipo: 'VENTA MANUAL', d, est: '', pto: '', sec: '', fAut: '', ident: '',
+      cli: m.cli || m.num || 'Venta manual', num: m.num || '', b0, bn: 0, be: 0, bg, iva,
+      total: r2(b0 + bg + iva), base: r2(b0 + bg), signo: 1, manual: true, manualId: m.id});
+  }
   [...R.compras, ...R.ventas, ...R.ret].forEach(r => r.d && R.years.add(r.d.y));
   const years = [...R.years].sort();
   R.yearList = years;
@@ -595,7 +603,8 @@ function renderEmp(){
 function renderFiles(){
   const R = S.R, by = k => S.files.filter(f => f.kind === k);
   const li = k => by(k).map(f => `<li><span title="${esc(f.name)}">${esc(f.name)} · ${f.kind === 'ret' ? 1 : f.rows.length}</span><button title="Quitar" data-rm="${f.id}">✕</button></li>`).join('');
-  $('#lC').innerHTML = li('compras'); $('#lV').innerHTML = li('ventas'); $('#lR').innerHTML = li('ret');
+  const nManV = R.ventas.filter(r => r.manual).length;
+  $('#lC').innerHTML = li('compras'); $('#lV').innerHTML = li('ventas') + (nManV ? `<li><span>Ventas manuales · ${nManV}</span><span></span></li>` : ''); $('#lR').innerHTML = li('ret');
   $('#nC').textContent = R.compras.length; $('#nV').textContent = R.ventas.length; $('#nR').textContent = R.ret.length;
 
   const ys = $('#year'), opts = ['<option value="auto">Automático' + (R.year ? ' (' + R.year + ')' : '') + '</option>']
@@ -686,10 +695,33 @@ function renderTab(){
         `<tr class="tot"><td colspan="4">TOTAL (todas las filas del año, sin filtro de búsqueda)</td><td class="r">${fmt(R.cY.reduce((a, r) => a + r.signo * r.b0, 0))}</td><td class="r">${fmt(R.cY.reduce((a, r) => a + r.signo * r.bg, 0))}</td><td class="r">${fmt(R.cY.reduce((a, r) => a + r.signo * (r.bn + r.be), 0))}</td><td class="r">${fmt(R.cY.reduce((a, r) => a + r.signo * r.iva, 0))}</td><td class="r">${fmt(R.cY.reduce((a, r) => a + r.signo * r.total, 0))}</td></tr>`);
     const q2 = $('#q'); if (q2) q2.addEventListener('input', e => { S.q = e.target.value; const pos = e.target.selectionStart; renderTab(); const n = $('#q'); n.focus(); n.setSelectionRange(pos, pos); });
   } else if (S.tab === 'ventas'){
-    B.innerHTML = R.vY.length ? tbl('<th>Fecha</th><th>Comprobante</th><th>Número</th><th>Cliente</th><th class="r">Base 0%</th><th class="r">Base gravada</th><th class="r">Base no objeto</th><th class="r">Base exenta</th><th class="r">IVA</th><th class="r">Total</th>',
-      R.vY.map(r => `<tr><td>${r.d.text}</td><td>${esc(r.tipo)}</td><td>${esc([r.est, r.pto, r.sec].filter(x => x !== '' && x != null).join('-'))}</td><td>${esc(r.cli)}</td><td class="r">${fmt(r.signo * r.b0)}</td><td class="r">${fmt(r.signo * r.bg)}</td><td class="r">${fmt(r.signo * r.bn)}</td><td class="r">${fmt(r.signo * r.be)}</td><td class="r">${fmt(r.signo * r.iva)}</td><td class="r">${fmt(r.signo * r.total)}</td></tr>`).join(''),
-      `<tr class="tot"><td colspan="4">TOTAL</td><td class="r">${fmt(R.vY.reduce((a, r) => a + r.signo * r.b0, 0))}</td><td class="r">${fmt(R.vY.reduce((a, r) => a + r.signo * r.bg, 0))}</td><td class="r">${fmt(R.vY.reduce((a, r) => a + r.signo * r.bn, 0))}</td><td class="r">${fmt(R.vY.reduce((a, r) => a + r.signo * r.be, 0))}</td><td class="r">${fmt(R.vY.reduce((a, r) => a + r.signo * r.iva, 0))}</td><td class="r">${fmt(R.vY.reduce((a, r) => a + r.signo * r.total, 0))}</td></tr>`)
-      : '<p class="muted">Sin ventas cargadas. Sube el Excel de ventas del SRI.</p>';
+    const hoy = new Date().toISOString().slice(0, 10);
+    const nMan = R.vY.filter(r => r.manual).length;
+    B.innerHTML = `<div class="toolbar" style="margin:0 0 6px">
+        <label>Fecha <input type="date" id="vF" value="${hoy}"></label>
+        <label>Número <input type="text" id="vN" style="width:95px" placeholder="opcional"></label>
+        <label>Cliente / detalle <input type="text" id="vCli" style="width:170px" placeholder="opcional"></label>
+        <label>Base 0% <input type="number" step="0.01" id="vB0" style="width:85px" placeholder="0.00"></label>
+        <label>Base gravada <input type="number" step="0.01" id="vBg" style="width:95px" placeholder="0.00"></label>
+        <label>IVA <input type="number" step="0.01" id="vIva" style="width:80px" placeholder="auto"></label>
+        <button class="btn primary" id="vAdd">Agregar venta manual</button>
+      </div>
+      <p class="muted" style="font-size:12px;margin:0 0 8px">Las bases son sin IVA. Si dejas IVA vacío se calcula con la tarifa general (${S.tarifa}%). La venta manual suma a Ingresos y recalcula el impuesto a la renta con la tabla del año. Para gastos sin factura usa la pestaña <b>Notas de venta</b>.</p>
+      <div class="msg info" style="margin:0 0 10px">Ingresos ${fmt(R.ingresos)} · Gastos ${fmt(R.gastos)} · Base imponible ${fmt(R.base)} · Impuesto causado ${fmt(R.calc.causado)} · ${R.pagar < 0 ? 'Saldo a favor' : 'A pagar'} ${fmt(Math.abs(R.pagar))}${nMan ? ` · ${nMan} venta${nMan > 1 ? 's' : ''} manual${nMan > 1 ? 'es' : ''}` : ''}</div>` +
+      (R.vY.length ? tbl('<th>Fecha</th><th>Comprobante</th><th>Número</th><th>Cliente</th><th class="r">Base 0%</th><th class="r">Base gravada</th><th class="r">Base no objeto</th><th class="r">Base exenta</th><th class="r">IVA</th><th class="r">Total</th><th></th>',
+        R.vY.map(r => `<tr><td>${r.d.text}</td><td>${esc(r.tipo)}${r.manual ? ' <span class="tag">manual</span>' : ''}</td><td>${esc(r.manual ? (r.num || '—') : [r.est, r.pto, r.sec].filter(x => x !== '' && x != null).join('-'))}</td><td>${esc(r.cli)}</td><td class="r">${fmt(r.signo * r.b0)}</td><td class="r">${fmt(r.signo * r.bg)}</td><td class="r">${fmt(r.signo * r.bn)}</td><td class="r">${fmt(r.signo * r.be)}</td><td class="r">${fmt(r.signo * r.iva)}</td><td class="r">${fmt(r.signo * r.total)}</td><td>${r.manual ? `<button class="btn small" data-mv="${r.manualId}">Quitar</button>` : ''}</td></tr>`).join(''),
+        `<tr class="tot"><td colspan="4">TOTAL</td><td class="r">${fmt(R.vY.reduce((a, r) => a + r.signo * r.b0, 0))}</td><td class="r">${fmt(R.vY.reduce((a, r) => a + r.signo * r.bg, 0))}</td><td class="r">${fmt(R.vY.reduce((a, r) => a + r.signo * r.bn, 0))}</td><td class="r">${fmt(R.vY.reduce((a, r) => a + r.signo * r.be, 0))}</td><td class="r">${fmt(R.vY.reduce((a, r) => a + r.signo * r.iva, 0))}</td><td class="r">${fmt(R.vY.reduce((a, r) => a + r.signo * r.total, 0))}</td><td></td></tr>`)
+        : '<p class="muted">Sin ventas cargadas. Sube el Excel/XML del SRI o agrega una venta manual arriba.</p>');
+    $('#vAdd').onclick = () => {
+      const f = $('#vF').value, num = $('#vN').value.trim(), cli = $('#vCli').value.trim();
+      const b0 = parseFloat($('#vB0').value) || 0, bg = parseFloat($('#vBg').value) || 0;
+      const ivaTxt = $('#vIva').value.trim();
+      const iva = ivaTxt === '' ? r2(bg * (S.tarifa || 15) / 100) : (parseFloat(ivaTxt) || 0);
+      if (!f || !(b0 > 0 || bg > 0 || iva > 0)) { alert('Pon fecha y al menos una base o IVA mayor a 0.'); return; }
+      S.ventasManual.push({id: S.nextId++, fecha: f, num, cli, b0: r2(b0), bg: r2(bg), iva: r2(iva)});
+      update();
+    };
+    B.querySelectorAll('[data-mv]').forEach(b => b.onclick = () => { S.ventasManual = S.ventasManual.filter(x => x.id !== +b.dataset.mv); update(); });
   } else if (S.tab === 'ret'){
     const lines = R.rY.flatMap(d => d.lineas.map(l => ({d, l})));
     B.innerHTML = lines.length ? tbl('<th>Serie</th><th>Fecha</th><th>Agente de retención</th><th>Tipo</th><th>Código</th><th class="r">Base</th><th class="r">%</th><th class="r">Retenido</th>',
@@ -698,8 +730,9 @@ function renderTab(){
       : '<p class="muted">Sin retenciones cargadas. Sube los XML de comprobantes de retención.</p>';
   } else if (S.tab === 'notas'){
     const list = S.manual.map((m, i) => ({m, i})).filter(({m}) => R.year === null || +m.fecha.slice(0, 4) === R.year);
-    B.innerHTML = `<p class="muted">Notas de venta o recibos físicos que no están en el SRI. Régimen general: se suman como gasto. RIMPE: se suman como ingreso. Quedan guardadas en esta empresa.</p>
-      <div class="toolbar" style="margin:0 0 12px"><label>Fecha <input type="date" id="nF"></label><label>Número <input type="text" id="nN" style="width:150px"></label><label>Detalle <input type="text" id="nD" style="width:240px"></label><label>Valor sin IVA <input type="number" step="0.01" id="nVal" style="width:110px"></label><button class="btn primary" id="nAdd">Agregar</button></div>` +
+    B.innerHTML = `<p class="muted" style="font-size:12.5px;margin:0 0 8px">Notas de venta o recibos físicos que no están en el SRI. Régimen general: se restan de la base como gasto. RIMPE: se suman como ingreso. Quedan guardadas en esta empresa.</p>
+      <div class="toolbar" style="margin:0 0 8px"><label>Fecha <input type="date" id="nF"></label><label>Número <input type="text" id="nN" style="width:150px"></label><label>Detalle <input type="text" id="nD" style="width:240px"></label><label>Valor sin IVA <input type="number" step="0.01" id="nVal" style="width:110px"></label><button class="btn primary" id="nAdd">Agregar</button></div>
+      <div class="msg info" style="margin:0 0 10px">Ingresos ${fmt(R.ingresos)} · Gastos ${fmt(R.gastos)} · Notas ${fmt(R.notasM)} · Base imponible ${fmt(R.base)} · Impuesto causado ${fmt(R.calc.causado)}</div>` +
       tbl('<th>Fecha</th><th>Número</th><th>Detalle</th><th class="r">Valor</th><th></th>', list.map(({m, i}) => `<tr><td>${m.fecha}</td><td>${esc(m.num)}</td><td>${esc(m.desc)}</td><td class="r">${fmt(m.valor)}</td><td><button class="btn small" data-nd="${i}">Quitar</button></td></tr>`).join(''), `<tr class="tot"><td colspan="3">TOTAL</td><td class="r">${fmt(R.notasM)}</td><td></td></tr>`);
     $('#nAdd').onclick = () => { const f = $('#nF').value, v = parseFloat($('#nVal').value); if (!f || !(v > 0)) { alert('Pon fecha y un valor mayor a 0.'); return; } S.manual.push({fecha: f, num: $('#nN').value.trim(), desc: $('#nD').value.trim(), valor: r2(v)}); update(); };
     B.querySelectorAll('[data-nd]').forEach(b => b.onclick = () => { S.manual.splice(+b.dataset.nd, 1); update(); });
